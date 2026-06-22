@@ -18,7 +18,7 @@ import os
 import types
 import warnings
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -374,6 +374,17 @@ FLASH_ATTENTION_VARIANTS = {
     "kernels-community/vllm-flash-attn3",
 }
 
+# Columns that are aligned with the token sequence (one value per token): they are packed/flattened like
+# `input_ids`. Anything else a processor emits (e.g. `pixel_values`, `image_grid_thw`, `smiles_input_ids`,
+# `smiles_attention_mask`) is a multimodal "feature column" that is carried alongside the sequence and merged
+# into the token stream by the model via `masked_scatter`.
+SEQUENCE_ALIGNED_COLUMNS = {"input_ids", "labels", "completion_mask", "assistant_masks", "token_type_ids"}
+
+
+def get_feature_columns(column_names: Sequence[str]) -> list[str]:
+    """Return the multimodal feature columns among `column_names` (everything not aligned with the sequence)."""
+    return [name for name in column_names if name not in SEQUENCE_ALIGNED_COLUMNS and name != "seq_lengths"]
+
 
 def get_dataset_column_names(dataset: Dataset | IterableDataset) -> list[str]:
     return list(next(iter(dataset)).keys()) if dataset.column_names is None else dataset.column_names
@@ -460,6 +471,8 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
     padding_free: bool = False
     pad_to_multiple_of: int | None = None
     return_tensors: str = "pt"
+    feature_columns: tuple[str, ...] = ()
+    feature_placeholder_ids: tuple[int, ...] = ()
 
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
         input_ids = [example["input_ids"] for example in examples]
@@ -549,6 +562,32 @@ class DataCollatorForLanguageModeling(DataCollatorMixin):
                 assistant_masks, padding_value=0, padding_side="right", pad_to_multiple_of=self.pad_to_multiple_of
             )
             output["labels"][assistant_masks == 0] = -100
+
+        # Exclude multimodal placeholder tokens (e.g. `<image>`, `<smiles>`) from the loss: their embeddings are
+        # overwritten by the model's `masked_scatter`, so they should not be prediction targets. Applied to the
+        # final (padded/flattened) labels so it holds for every loss path, including chunked cross-entropy.
+        if self.feature_placeholder_ids:
+            placeholder_ids = torch.tensor(self.feature_placeholder_ids, device=output["input_ids"].device)
+            output["labels"][torch.isin(output["input_ids"], placeholder_ids)] = -100
+
+        # Pass through multimodal feature columns (e.g. `pixel_values`, `smiles_input_ids`). These are not aligned
+        # with the token sequence: each placeholder token in `input_ids` reserves a position the model fills via
+        # `masked_scatter`. A feature column is expected to be rank >= 2 with dim 0 indexing items (images /
+        # molecules). After packing, a row holds a list of its member documents' feature tensors; we flatten
+        # (examples -> packed documents -> items) into a flat list of per-item tensors and pad-stack them to
+        # `[total_items, *max_item_dims]`, preserving the order placeholders appear in the flattened sequence.
+        # Padded positions are masked by the corresponding attention/mask feature column inside the model, so a
+        # padding value of 0 is safe for every feature column.
+        for name in self.feature_columns:
+            if name not in examples[0]:
+                continue
+            items = []
+            for example in examples:
+                value = example[name]
+                documents = value if batch_seq_lengths is not None else [value]
+                for document in documents:
+                    items.extend(torch.as_tensor(document))
+            output[name] = pad(items, padding_value=0, padding_side="right")
         return output
 
     @staticmethod
@@ -1025,16 +1064,13 @@ class SFTTrainer(_BaseTrainer):
         else:
             added_tokens = []
 
-        # Catch some wrong configurations related to VLMs
-        if self._is_vlm and args.packing:
-            raise ValueError(
-                "Packing is not supported for vision-language models. Please set `packing=False` in the SFTConfig."
-            )
-        if self._is_vlm and args.padding_free:
-            raise ValueError(
-                "Padding-free training is yet not supported for vision-language models. Please set "
-                "`padding_free=False` in the `SFTConfig`."
-            )
+        # Catch some wrong configurations related to VLMs.
+        # Packing and padding-free ARE supported for vision-language models: the dataset is pre-tokenized (so
+        # image/feature placeholders are already expanded in `input_ids`) and the modality features (e.g.
+        # `pixel_values`) are carried alongside as feature columns. See `_prepare_dataset` and
+        # `DataCollatorForLanguageModeling`. This relies on the model performing a length-preserving
+        # `masked_scatter` merge and a backbone that consumes `position_ids` under FlashAttention (true for
+        # LLaVA-style 1D-RoPE models; not for 3D-mRoPE models such as Qwen2-VL).
         if self._is_vlm and args.assistant_only_loss:
             raise ValueError(
                 "Assistant-only loss is not yet supported for vision-language models. Please set "
@@ -1177,7 +1213,14 @@ class SFTTrainer(_BaseTrainer):
                 "model does not seem to be a vision-language model. Please check your model and dataset."
             )
 
-        if data_collator is None and not self._is_vision_dataset:
+        # Vision-language models route through the pre-tokenized feature-column path when packing or padding-free
+        # is requested: placeholders are expanded up front and the modality features (e.g. `pixel_values`,
+        # `smiles_input_ids`) are carried as feature columns and assembled by `DataCollatorForLanguageModeling`.
+        # Otherwise, images are processed on the fly by `DataCollatorForVisionLanguageModeling`.
+        self._pretokenize_vlm = self._is_vlm and (args.packing or self.padding_free)
+        use_vision_collator = self._is_vision_dataset and not self._pretokenize_vlm
+
+        if data_collator is None and not use_vision_collator:
             # Get the pad token: if not provided, use the one from the processing class or the eos token
             # if the processing class does not have a pad token.
             pad_token = args.pad_token or self._tokenizer.pad_token or self._tokenizer.eos_token
@@ -1188,6 +1231,8 @@ class SFTTrainer(_BaseTrainer):
                     "in the vocabulary before using it as a padding token."
                 )
             self._tokenizer.pad_token = pad_token
+            # For the pre-tokenized VLM path, `feature_columns` is filled in after dataset preparation, once the
+            # processor's output columns are known.
             data_collator = DataCollatorForLanguageModeling(
                 pad_token_id=self._tokenizer.pad_token_id,
                 max_length=None if self.padding_free else args.max_length,
@@ -1196,7 +1241,7 @@ class SFTTrainer(_BaseTrainer):
                 padding_free=self.padding_free,
                 pad_to_multiple_of=args.pad_to_multiple_of,
             )
-        elif data_collator is None and self._is_vision_dataset:
+        elif data_collator is None and use_vision_collator:
             data_collator = DataCollatorForVisionLanguageModeling(
                 processor=processing_class,
                 max_length=args.max_length,
@@ -1238,18 +1283,22 @@ class SFTTrainer(_BaseTrainer):
             )
 
         # Dataset
-        if self.padding_free and not args.packing and args.max_length is not None and not self._is_vision_dataset:
+        # The on-the-fly vision collator enforces `max_length` itself; every other path (text, and the
+        # pre-tokenized VLM path) does not enforce it without packing.
+        on_the_fly_vision = self._is_vision_dataset and not self._pretokenize_vlm
+        if self.padding_free and not args.packing and args.max_length is not None and not on_the_fly_vision:
             raise ValueError(
                 "When `padding_free=True` without packing, `max_length` is not enforced. Either enable packing "
                 "(e.g., `packing=True, packing_strategy='bfd'`), provide already truncated inputs, or set "
                 "`max_length=None`."
             )
-        # Skip dataset preparation if `skip_prepare_dataset=True` in `dataset_kwargs`, or if it's a VLM, where
-        # preprocessing (e.g., image-to-pixel conversion) is too costly and done on the fly instead.
+        # Skip dataset preparation if `skip_prepare_dataset=True` in `dataset_kwargs`, or for the on-the-fly
+        # vision path, where preprocessing (e.g., image-to-pixel conversion) is too costly and done on the fly
+        # instead. The pre-tokenized VLM path (packing / padding-free) does run preparation.
         skip_prepare_dataset = (
             args.dataset_kwargs is not None
             and args.dataset_kwargs.get("skip_prepare_dataset", False)
-            or self._is_vision_dataset
+            or (self._is_vision_dataset and not self._pretokenize_vlm)
         )
         if not skip_prepare_dataset:
             if self.completion_only_loss and formatting_func:
@@ -1273,6 +1322,23 @@ class SFTTrainer(_BaseTrainer):
                     eval_dataset = self._prepare_dataset(
                         eval_dataset, processing_class, args, packing, formatting_func, "eval"
                     )
+
+        # For the pre-tokenized VLM path, tell the collator which columns are multimodal feature columns (e.g.
+        # `pixel_values`, `smiles_input_ids`) so it assembles them instead of treating them as token columns. The
+        # same columns must be kept in the trainer's signature so `remove_unused_columns` does not drop them.
+        self._feature_columns: tuple[str, ...] = ()
+        if self._pretokenize_vlm:
+            self._feature_columns = tuple(get_feature_columns(get_dataset_column_names(train_dataset)))
+            if isinstance(data_collator, DataCollatorForLanguageModeling):
+                data_collator.feature_columns = self._feature_columns
+                # Exclude modality placeholder tokens from the loss (their embeddings are replaced by the model's
+                # `masked_scatter`). Read the placeholder id from the common multimodal config fields if present.
+                placeholder_ids = []
+                for name in ("image_token_id", "image_token_index", "video_token_id", "smiles_token_index"):
+                    value = getattr(model.config, name, None)
+                    if isinstance(value, int):
+                        placeholder_ids.append(value)
+                data_collator.feature_placeholder_ids = tuple(dict.fromkeys(placeholder_ids))
 
         # Loss function
         if not args.use_liger_kernel:  # liger supports dft loss by just passing use_token_scaling=True
@@ -1407,6 +1473,92 @@ class SFTTrainer(_BaseTrainer):
         if self._is_vlm:
             return {k: v[0] for k, v in result.items()}
         return result
+
+    def _tokenize_multimodal(
+        self,
+        example: dict,
+        processing_class: ProcessorMixin,
+        dataset_text_field: str,
+    ) -> dict[str, Any]:
+        """Tokenize a single multimodal example for the pre-tokenized (packing / padding-free) VLM path.
+
+        Runs the full processor so that the placeholder tokens are expanded in `input_ids` and the modality
+        features (e.g. `pixel_values`, `smiles_input_ids`) are materialized as feature columns. Returns
+        `input_ids` plus any feature columns the processor emits. `attention_mask` is dropped since the collator
+        regenerates it. Supports both language-modeling (a `messages` or text field) and prompt-completion
+        datasets; for prompt-completion it also emits a `completion_mask` (modality content lives in the prompt).
+
+        Args:
+            example (`dict`):
+                A single conversational (`messages`) or standard (text field) example, optionally with an
+                `images`/`image` field.
+            processing_class ([`~transformers.ProcessorMixin`]):
+                The processor used to tokenize text and process the modality inputs.
+            dataset_text_field (`str`):
+                Name of the text column for standard (non-conversational) datasets.
+        """
+        images = None
+        if "images" in example:
+            images = example["images"]
+        elif "image" in example:
+            images = [example["image"]]
+        if images == []:
+            images = None
+
+        if "prompt" in example:
+            # Prompt-completion: tokenize prompt and completion separately (modality content lives in the prompt)
+            # and emit a `completion_mask` so the collator can restrict the loss to the completion.
+            if is_conversational(example):
+                rendered = apply_chat_template(
+                    {
+                        "prompt": prepare_multimodal_messages(example["prompt"], images=images or []),
+                        "completion": prepare_multimodal_messages(example["completion"]),
+                    },
+                    processing_class,
+                )
+                prompt_text, completion_text = rendered["prompt"], rendered["completion"]
+            else:
+                prompt_text, completion_text = example["prompt"], example["completion"]
+
+            prompt_processed = processing_class(
+                images=images, text=[prompt_text], add_special_tokens=False, return_tensors=None
+            )
+            completion_processed = processing_class(
+                text=[completion_text], add_special_tokens=False, return_tensors=None
+            )
+            prompt_ids = prompt_processed["input_ids"][0]
+            completion_ids = completion_processed["input_ids"][0]
+            output = {
+                "input_ids": prompt_ids + completion_ids,
+                "completion_mask": [0] * len(prompt_ids) + [1] * len(completion_ids),
+            }
+            # Feature columns come from the prompt (where the placeholders / modality content are).
+            for key, value in prompt_processed.items():
+                if key not in SEQUENCE_ALIGNED_COLUMNS and key != "attention_mask":
+                    output[key] = value
+            return output
+
+        # Language modeling (messages / text field): loss on the full sequence (placeholders masked separately).
+        if is_conversational(example):
+            messages = prepare_multimodal_messages(example["messages"], images=images or [])
+            text = processing_class.apply_chat_template(messages, chat_template=self.chat_template)
+        else:
+            text = example[dataset_text_field]
+
+        processed = processing_class(
+            images=images,
+            text=[text],
+            add_special_tokens=False,  # the chat template already adds the special tokens
+            return_tensors=None,
+        )
+        # Unwrap the batch dimension on sequence-aligned columns; keep feature columns (which carry their own
+        # leading item dimension, e.g. number of images / molecules) as-is.
+        output = {}
+        for key, value in processed.items():
+            if key == "attention_mask":
+                continue  # regenerated by the collator
+            output[key] = value[0] if key in SEQUENCE_ALIGNED_COLUMNS else value
+        return output
 
     def _prepare_dataset(
         self,
@@ -1547,15 +1699,33 @@ class SFTTrainer(_BaseTrainer):
                         )
                     return output
 
-                dataset = dataset.map(
-                    tokenize_fn,
-                    fn_kwargs={
-                        "processing_class": processing_class,
-                        "dataset_text_field": args.dataset_text_field,
-                        "assistant_only_loss": args.assistant_only_loss,
-                    },
-                    **map_kwargs,
-                )
+                if self._is_vlm:
+                    # Multimodal pre-tokenization: run the processor so placeholders are expanded in `input_ids`
+                    # and modality features (e.g. `pixel_values`) are materialized as feature columns. Replace the
+                    # raw columns ("messages", "images", ...) with the processor outputs.
+                    dataset = dataset.map(
+                        self._tokenize_multimodal,
+                        fn_kwargs={
+                            "processing_class": processing_class,
+                            "dataset_text_field": args.dataset_text_field,
+                        },
+                        remove_columns=get_dataset_column_names(dataset),
+                        **map_kwargs,
+                    )
+                else:
+                    dataset = dataset.map(
+                        tokenize_fn,
+                        fn_kwargs={
+                            "processing_class": processing_class,
+                            "dataset_text_field": args.dataset_text_field,
+                            "assistant_only_loss": args.assistant_only_loss,
+                        },
+                        **map_kwargs,
+                    )
+
+            # Multimodal feature columns (e.g. `pixel_values`, `smiles_input_ids`) are carried alongside the token
+            # sequence instead of being packed into it.
+            feature_columns = get_feature_columns(get_dataset_column_names(dataset)) if self._is_vlm else []
 
             # Pack
             if packing:
@@ -1569,6 +1739,7 @@ class SFTTrainer(_BaseTrainer):
                     columns.append("completion_mask")
                 if "assistant_masks" in get_dataset_column_names(dataset):
                     columns.append("assistant_masks")
+                columns += feature_columns
 
                 dataset = dataset.select_columns(columns)
 
@@ -1577,11 +1748,15 @@ class SFTTrainer(_BaseTrainer):
                 if args.shuffle_dataset:
                     dataset = dataset.shuffle(seed=args.seed)
 
-                # Packing adds new column "seq_lengths" needed for document aware FlashAttention
-                dataset = pack_dataset(dataset, args.max_length, args.packing_strategy, map_kwargs)
-            # For Liger kernel, ensure only the essential columns
+                # Packing adds new column "seq_lengths" needed for document aware FlashAttention. Feature columns
+                # are regrouped per packed row rather than concatenated into the sequence.
+                dataset = pack_dataset(
+                    dataset, args.max_length, args.packing_strategy, map_kwargs, feature_columns=feature_columns
+                )
+            # For Liger kernel, ensure only the essential columns (plus any multimodal feature columns)
             if args.use_liger_kernel:
                 collator_expected_keys = {"input_ids", "seq_lengths", "completion_mask", "assistant_masks"}
+                collator_expected_keys.update(feature_columns)
                 column_names = get_dataset_column_names(dataset)
                 dataset = dataset.select_columns(collator_expected_keys.intersection(column_names))
 
@@ -1596,7 +1771,17 @@ class SFTTrainer(_BaseTrainer):
         # and "attention_mask"). When using `train_on_completion_only` we add a "completion_mask" column to the
         # dataset. So we need to override the default signature columns to include "completion_mask" as well.
         if self._signature_columns is None:
-            if self._is_vision_dataset:
+            if self._pretokenize_vlm:
+                # Pre-tokenized VLM: keep token columns, packing metadata, and the multimodal feature columns.
+                self._signature_columns = [
+                    "input_ids",
+                    "labels",
+                    "seq_lengths",
+                    "completion_mask",
+                    "assistant_masks",
+                    *self._feature_columns,
+                ]
+            elif self._is_vision_dataset:
                 self._signature_columns = ["messages", "prompt", "completion", "image", "images"]
             else:
                 self._signature_columns = ["input_ids", "labels", "seq_lengths", "completion_mask", "assistant_masks"]

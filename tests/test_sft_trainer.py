@@ -182,6 +182,42 @@ class TestDataCollatorForLanguageModeling(TrlTestCase):
         torch.testing.assert_close(result["position_ids"], torch.tensor([[0, 1, 2, 0, 1, 2, 0, 1, 2, 3, 0]]))
         torch.testing.assert_close(result["labels"], torch.tensor([[-100, 2, 3, -100, 5, 6, -100, 8, 9, 10, -100]]))
 
+    def test_padding_free_feature_columns(self):
+        """Padding-free with a multimodal feature column (no packing): flatten items and pad-stack them."""
+        collator = DataCollatorForLanguageModeling(
+            pad_token_id=0, padding_free=True, feature_columns=("smiles_input_ids",)
+        )
+        # Each example has one molecule, stored as `[n_items=1, L]`.
+        examples = [
+            {"input_ids": [1, 2, 3], "smiles_input_ids": [[91, 92]]},
+            {"input_ids": [4, 5], "smiles_input_ids": [[93]]},
+        ]
+
+        result = collator(examples)
+
+        assert set(result.keys()) == {"input_ids", "position_ids", "labels", "smiles_input_ids"}
+        torch.testing.assert_close(result["input_ids"], torch.tensor([[1, 2, 3, 4, 5]]))
+        # One row per molecule across the batch, padded to the longest molecule.
+        torch.testing.assert_close(result["smiles_input_ids"], torch.tensor([[91, 92], [93, 0]]))
+
+    def test_packing_feature_columns(self):
+        """Packed + padding-free: each row holds its member documents' features; items flatten in token order."""
+        collator = DataCollatorForLanguageModeling(
+            pad_token_id=0, padding_free=True, feature_columns=("smiles_input_ids",)
+        )
+        # After packing, a feature column row is a list of member documents, each `[n_items, L]`.
+        examples = [
+            {"input_ids": [1, 2, 3, 4, 5, 6], "seq_lengths": [3, 3], "smiles_input_ids": [[[91, 92]], [[93]]]},
+            {"input_ids": [7, 8, 9, 10, 11], "seq_lengths": [4, 1], "smiles_input_ids": [[[94, 95, 96]], [[97]]]},
+        ]
+
+        result = collator(examples)
+
+        torch.testing.assert_close(result["input_ids"], torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]]))
+        torch.testing.assert_close(
+            result["smiles_input_ids"], torch.tensor([[91, 92, 0], [93, 0, 0], [94, 95, 96], [97, 0, 0]])
+        )
+
     def test_pad_to_multiple_of(self):
         """Test padding to multiple of specified value."""
         collator = DataCollatorForLanguageModeling(pad_token_id=0, pad_to_multiple_of=4)
@@ -1734,6 +1770,118 @@ class TestSFTTrainer(TrlTestCase):
                 assert torch.equal(param, new_param), f"Param {n} expected frozen by LLaVA design, but changed"
             else:
                 assert not torch.equal(param, new_param), f"Param {n} is not updated"
+
+    @require_vision
+    @ignore_warnings(message="You are using packing, but the attention implementation is not.*", category=UserWarning)
+    @ignore_warnings(message="Padding-free training is enabled, but the attention.*", category=UserWarning)
+    def test_train_vlm_packing(self):
+        # Packing for a VLM: the dataset is pre-tokenized (image placeholders expanded), `pixel_values` is carried
+        # as a feature column through packing, and the padding-free collator assembles it. Runs on CPU with eager
+        # attention (FA2 is only needed for correct cross-document masking, not to exercise the plumbing).
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            packing=True,
+            packing_strategy="bfd",
+            max_length=2048,  # large enough that no image-bearing example is truncated mid-sequence
+            per_device_train_batch_size=2,
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-LlavaForConditionalGeneration", args=training_args, train_dataset=dataset
+        )
+
+        assert isinstance(trainer.data_collator, DataCollatorForLanguageModeling)
+        assert "pixel_values" in trainer.data_collator.feature_columns
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        # Check that the params have changed (vision_feature_layer=-2 leaves layers.1 / post_layernorm frozen).
+        for n, param in previous_trainable_params.items():
+            if "encoder.layers.1" in n or "post_layernorm" in n:
+                continue
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Param {n} is not updated"
+
+    @require_kernels
+    @pytest.mark.skipif(
+        not is_ampere_or_newer() and torch_device != "xpu",
+        reason="Flash Attention 2 requires Ampere or newer GPU, or XPU",
+    )
+    @require_vision
+    def test_train_vlm_padding_free(self):
+        # Padding-free VLM training with FlashAttention: sequences are flattened with `position_ids` and
+        # `pixel_values` is carried as a feature column. This is the correctness path (FA2 builds `cu_seqlens`
+        # from `position_ids`, preventing cross-document attention).
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            padding_free=True,
+            max_length=None,
+            per_device_train_batch_size=2,
+            model_init_kwargs={"attn_implementation": "kernels-community/flash-attn2"},
+            bf16=True,  # flash_attention_2 only supports bf16 and fp16
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-LlavaForConditionalGeneration", args=training_args, train_dataset=dataset
+        )
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+
+        for n, param in previous_trainable_params.items():
+            if "encoder.layers.1" in n or "post_layernorm" in n:
+                continue
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Param {n} is not updated"
+
+    @require_liger_kernel
+    @require_torch_accelerator
+    @require_vision
+    @ignore_warnings(message="You are using packing, but the attention implementation is not.*", category=UserWarning)
+    @ignore_warnings(message="Padding-free training is enabled, but the attention.*", category=UserWarning)
+    def test_train_vlm_packing_liger(self):
+        # Liger kernels with a VLM + packing: `loss_type` auto-resolves to "nll" (chunked_nll is incompatible
+        # with liger), and the multimodal feature columns must survive the liger column selection.
+        dataset = load_dataset("trl-internal-testing/zen-image", "conversational_language_modeling", split="train")
+
+        training_args = SFTConfig(
+            output_dir=self.tmp_dir,
+            packing=True,
+            packing_strategy="bfd",
+            max_length=2048,
+            per_device_train_batch_size=2,
+            use_liger_kernel=True,
+            bf16=True,
+            report_to="none",
+        )
+        trainer = SFTTrainer(
+            model="trl-internal-testing/tiny-LlavaForConditionalGeneration", args=training_args, train_dataset=dataset
+        )
+
+        assert trainer.args.loss_type == "nll"  # liger forces non-chunked loss
+        assert "pixel_values" in trainer.data_collator.feature_columns
+
+        previous_trainable_params = {n: param.clone() for n, param in trainer.model.named_parameters()}
+
+        trainer.train()
+
+        assert trainer.state.log_history[-1]["train_loss"] is not None
+        for n, param in previous_trainable_params.items():
+            if "encoder.layers.1" in n or "post_layernorm" in n:
+                continue
+            new_param = trainer.model.get_parameter(n)
+            assert not torch.equal(param, new_param), f"Param {n} is not updated"
 
     @pytest.mark.parametrize(
         "model_id",

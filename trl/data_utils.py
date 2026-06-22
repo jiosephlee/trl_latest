@@ -692,23 +692,45 @@ class _SegmentTree:
 
 
 def _pack_bfd(
-    examples: pa.Table, seq_length: int, on_seq_length_overflow: Literal["truncate", "split"] = "truncate"
+    examples: pa.Table,
+    seq_length: int,
+    on_seq_length_overflow: Literal["truncate", "split"] = "truncate",
+    feature_columns: Sequence[str] = (),
 ) -> pa.Table:
-    """Pack sequences in a pyarrow Table using Best Fit Decreasing strategy."""
-    columns = [column.chunks[0] for column in examples.combine_chunks().columns]
+    """Pack sequences in a pyarrow Table using Best Fit Decreasing strategy.
+
+    Columns not listed in `feature_columns` are *token columns* (e.g. `input_ids`, `completion_mask`): they
+    are length-aligned with the token sequence and packed by concatenating documents up to `seq_length`.
+    Columns listed in `feature_columns` (e.g. `pixel_values`, `smiles_input_ids`) are *not* aligned to the
+    token sequence; they are regrouped so that each packed row holds the ordered feature values of the
+    documents that landed in that row (one extra list level), to be concatenated later by the collator. The
+    document's placeholder tokens (which live in the token columns) reserve the positions the model's
+    `masked_scatter` will fill from these features, so token/feature alignment is preserved as long as
+    feature-bearing documents are never truncated mid-sequence (guarded upstream; see SFTTrainer).
+    """
+    examples = examples.combine_chunks()
+    feature_columns = set(feature_columns)
+    token_names = [name for name in examples.column_names if name not in feature_columns]
+    feat_names = [name for name in examples.column_names if name in feature_columns]
+    columns = [examples[name].chunks[0] for name in token_names]
+    feat_columns = [examples[name].chunks[0] for name in feat_names]
     _check_if_columns_can_be_packed(columns)
     assert len(columns) > 0
 
     lengths = pc.list_value_length(columns[0])
 
-    # Filter out empty sequences
+    # Filter out empty sequences (apply the same mask to feature columns to keep rows aligned)
     non_empty_mask = pc.greater(lengths, 0)
     columns = [pc.filter(column, non_empty_mask) for column in columns]
+    feat_columns = [pc.filter(column, non_empty_mask) for column in feat_columns]
     lengths = pc.filter(lengths, non_empty_mask)
 
     if on_seq_length_overflow == "truncate":
         columns = [pc.list_slice(column, 0, seq_length) for column in columns]
     elif on_seq_length_overflow == "split":
+        # Splitting documents into fragments changes the document-to-row mapping, which would desync feature
+        # columns. `pack_dataset` already forbids feature columns with the "split" strategy.
+        assert not feat_columns
         lengths = lengths.to_numpy()
         # Split the sequences longer than `seq_length` into chunks (of length `seq_length` or less) while respecting sequence boundaries
         num_fragments = np.ceil(lengths / seq_length).astype(int)
@@ -725,7 +747,7 @@ def _pack_bfd(
     else:
         raise ValueError(f"Invalid `on_seq_length_overflow`: {on_seq_length_overflow}. Use 'truncate' or 'split'.")
 
-    examples = pa.Table.from_arrays(columns, names=examples.column_names)
+    examples = pa.Table.from_arrays(columns, names=token_names)
     lengths = pc.list_value_length(columns[0])
     examples = examples.append_column("seq_lengths", lengths)  # Allows us to later construct `position_ids`
     ids = np.arange(len(examples))
@@ -760,8 +782,11 @@ def _pack_bfd(
         if space > 0:
             segment_tree.add(space)
 
-    examples = pc.take(examples, [id_ for bin in bins for id_ in bin["ids"]])
+    reorder = [id_ for bin in bins for id_ in bin["ids"]]
+    examples = pc.take(examples, reorder)
     offsets = np.cumsum([0] + [bin["length"] for bin in bins])
+    # Number of documents per packed row, used to regroup both `seq_lengths` and the feature columns.
+    bin_offsets = np.cumsum([0] + [len(bin["ids"]) for bin in bins], dtype=np.int32)
 
     assert all(
         column.num_chunks == 1 for column in examples.columns
@@ -769,7 +794,7 @@ def _pack_bfd(
 
     lengths = examples["seq_lengths"].chunks[0]
     examples = examples.drop_columns("seq_lengths")
-    lengths = pa.ListArray.from_arrays(np.cumsum([0] + [len(bin["ids"]) for bin in bins], dtype=np.int32), lengths)
+    lengths = pa.ListArray.from_arrays(bin_offsets, lengths)
 
     columns = []
     for column in examples.columns:
@@ -778,7 +803,20 @@ def _pack_bfd(
         dtype = column.offsets.type.to_pandas_dtype()
         column = type(column).from_arrays(offsets.astype(dtype), column.values)
         columns.append(column)
-    return pa.Table.from_arrays(columns + [lengths], names=examples.column_names + ["seq_lengths"])
+
+    # Regroup feature columns: each packed row holds the ordered feature values of its member documents
+    # (one extra list level). The collator later concatenates these across the batch.
+    new_feat_columns = []
+    for column in feat_columns:
+        column = pc.take(column, reorder)
+        if isinstance(column, pa.ChunkedArray):
+            column = column.combine_chunks()
+        new_feat_columns.append(pa.ListArray.from_arrays(bin_offsets, column))
+
+    return pa.Table.from_arrays(
+        columns + new_feat_columns + [lengths],
+        names=token_names + feat_names + ["seq_lengths"],
+    )
 
 
 def _pack_wrapped(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -802,6 +840,7 @@ def pack_dataset(
     seq_length: int,
     strategy: str = "bfd",
     map_kwargs: dict[str, Any] | None = None,
+    feature_columns: Sequence[str] | None = None,
 ) -> DatasetType:
     r"""
     Pack sequences in a dataset into chunks of size `seq_length`.
@@ -823,6 +862,11 @@ def pack_dataset(
                 to completely fill each packed sequence with data.
         map_kwargs (`dict`, *optional*):
             Additional keyword arguments to pass to the dataset's map method when packing examples.
+        feature_columns (`Sequence[str]`, *optional*):
+            Names of columns that are *not* aligned with the token sequence (e.g. `pixel_values`,
+            `smiles_input_ids` for multimodal models). They are regrouped per packed row instead of being
+            concatenated into the sequence. Only supported with the `"bfd"` strategy, since splitting or
+            wrapping documents mid-sequence would desync these features from their placeholder tokens.
 
     Returns:
         [`~datasets.Dataset`] or [`~datasets.DatasetDict`]: The dataset with packed sequences. The number of examples
@@ -856,16 +900,27 @@ def pack_dataset(
     if map_kwargs is None:
         map_kwargs = {}
 
+    feature_columns = tuple(feature_columns or ())
     valid_strategies = ("bfd", "bfd_split", "wrapped")
     if strategy not in valid_strategies:
         raise ValueError(f"Invalid packing strategy '{strategy}', must be one of {valid_strategies}.")
+    if feature_columns and strategy != "bfd":
+        raise ValueError(
+            f"Packing with feature columns {sorted(feature_columns)} is only supported with the 'bfd' strategy, "
+            f"got '{strategy}'. The 'bfd_split' and 'wrapped' strategies cut documents mid-sequence, which would "
+            "desync these features from their placeholder tokens."
+        )
     format = _get_dataset_format(dataset)
     dataset = dataset.with_format("arrow")
     if strategy == "bfd":
         dataset = dataset.map(
             _pack_bfd,
             batched=True,
-            fn_kwargs={"seq_length": seq_length, "on_seq_length_overflow": "truncate"},
+            fn_kwargs={
+                "seq_length": seq_length,
+                "on_seq_length_overflow": "truncate",
+                "feature_columns": feature_columns,
+            },
             **map_kwargs,
         )
     elif strategy == "bfd_split":

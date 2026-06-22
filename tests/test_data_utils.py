@@ -1203,6 +1203,34 @@ class TestPackDatasetBfd(TrlTestCase):
         expected_format["columns"].remove("seq_lengths")
         assert format == dataset.format
 
+    def test_with_feature_column(self):
+        # `smiles_input_ids` is a feature column: not aligned with the token sequence. It must be regrouped so
+        # each packed row holds its member documents' feature values (one extra list level), not packed into the
+        # token sequence. Token packing matches `test_with_dataset`: bin0=[doc1], bin1=[doc0, doc2].
+        examples = {
+            "input_ids": [[1, 2, 3], [4, 5, 6, 7], [8]],
+            "smiles_input_ids": [[91, 92], [93], [94]],
+        }
+        dataset = Dataset.from_dict(examples)
+        seq_length = 4
+        expected_output = {
+            "input_ids": [[4, 5, 6, 7], [1, 2, 3, 8]],
+            "smiles_input_ids": [[[93]], [[91, 92], [94]]],
+            "seq_lengths": [[4], [3, 1]],
+        }
+        dataset = pack_dataset(dataset, seq_length, strategy="bfd", feature_columns=["smiles_input_ids"])
+        assert dataset.to_dict() == expected_output
+
+    def test_feature_column_rejected_for_non_bfd(self):
+        examples = {
+            "input_ids": [[1, 2, 3], [4, 5, 6, 7], [8]],
+            "smiles_input_ids": [[91, 92], [93], [94]],
+        }
+        dataset = Dataset.from_dict(examples)
+        for strategy in ("bfd_split", "wrapped"):
+            with pytest.raises(ValueError, match="only supported with the 'bfd' strategy"):
+                pack_dataset(dataset, 4, strategy=strategy, feature_columns=["smiles_input_ids"])
+
     def test_with_iterable_dataset(self):
         examples = {
             "input_ids": [[1, 2, 3], [4, 5, 6, 7], [8]],
